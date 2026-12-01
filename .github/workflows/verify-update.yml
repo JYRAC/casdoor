@@ -80,6 +80,13 @@ jobs:
             echo "candidate: #$n $TITLE ($HEAD)"
             echo "- candidate #$n: $TITLE" >> "$GITHUB_STEP_SUMMARY"
 
+            # majorの更新は、PRは作らせるが、自動の検証・マージの対象にしない(手動で見る)。
+            # PR番号を明示したときだけ、majorでも検証する。
+            if [ -z "${PR_INPUT:-}" ] && jq -e '.labels[]? | select(.name=="major")' <<<"$PRJ" >/dev/null; then
+              echo "skip: PR #$n is a major update (manual only; pass the PR number to verify it)"
+              echo "- #$n skipped: major update (manual)" >> "$GITHUB_STEP_SUMMARY"; return 1
+            fi
+
             # 安全確認: Renovate本人の、同一リポジトリのブランチで、Dockerfileの FROM / ARG BAO_VERSION / ARG NETBIRD_VERSION 行だけの変更
             if [ "$AUTHOR" != "renovate[bot]" ] || [ "$HEADREPO" != "$REPO" ]; then
               echo "::error::PR #$n is not from renovate[bot] in this repo; refusing"; ERRS=$((ERRS+1)); return 1

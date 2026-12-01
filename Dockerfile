@@ -2,6 +2,10 @@
 #   gate.go（ゲートと監視）、policy.go（許可リストの読み込み）、rules.go（Casdoor の例外と、内部口の許可リスト）、
 #   internal.go（内部口 A、B）を、Goモジュールとしてビルドする。go.sum は、ビルド時に pgx の版から作る
 #   （Goのチェックサムデータベースで改ざんを検証）。pgx の版を上げるときは PGX_VERSION を書き換える。
+# 依存（pgx が使う golang.org/x/text など）は、go get -u で、ビルド時点の最新の minor/patch にする
+# （pgx が宣言している最低限の版のままだと、修正版が出ても上がらないため）。
+# Render はビルドのキャッシュを使うので、この RUN は、gate.go などのソースか PGX_VERSION が変わるか、
+# キャッシュを消すまで、再実行されない。依存だけ更新したいときは、Render で「Clear build cache & deploy」を実行する。
 FROM golang:1.27-alpine AS gate-build
 # 依存の pgx が、より新しいGoを求める場合に、必要な版を自動で取得する
 ENV GOTOOLCHAIN=auto \
@@ -10,7 +14,7 @@ ARG PGX_VERSION=v5.9.2
 WORKDIR /src
 COPY gate.go policy.go rules.go internal.go signed.go ./
 RUN go mod init gate && \
-    go get github.com/jackc/pgx/v5@${PGX_VERSION} && \
+    go get -u github.com/jackc/pgx/v5@${PGX_VERSION} && \
     go mod tidy && \
     go build -trimpath -ldflags="-s -w" -o /out/gate .
 

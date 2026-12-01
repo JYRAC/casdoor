@@ -9,7 +9,7 @@
   ],
   "dependencyDashboard": false,
   "timezone": "Asia/Tokyo",
-  "minimumReleaseAge": "2 days",
+  "minimumReleaseAge": "3 days",
   "internalChecksFilter": "strict",
   "prConcurrentLimit": 4,
   "automerge": false,
@@ -47,27 +47,9 @@
       "matchUpdateTypes": [
         "major"
       ],
-      "enabled": false
-    },
-    {
-      "matchDepNames": [
-        "openbao/openbao"
-      ],
-      "matchUpdateTypes": [
-        "minor",
+      "addLabels": [
         "major"
-      ],
-      "enabled": false
-    },
-    {
-      "matchDepNames": [
-        "netbirdio/netbird"
-      ],
-      "matchUpdateTypes": [
-        "minor",
-        "major"
-      ],
-      "enabled": false
+      ]
     },
     {
       "matchUpdateTypes": [

@@ -4,6 +4,8 @@ services:
     runtime: docker
     dockerfilePath: ./Dockerfile
     plan: free
+    # デプロイは、deploy-secrets.yml だけが行う（wrapped token が、毎回、新しく要るため）
+    autoDeploy: false
     envVars:
       - key: GIN_MODE
         value: release
