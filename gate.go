@@ -21,7 +21,8 @@ package main
 //   GATE_EXACT_ALLOW            IP制限の例外。"GET /path,POST /path2" のように、完全一致で
 //   GATE_REDIRECT_URL           既定 https://gate.jyrac.stki.org/
 //   GATE_DENIED_URL             既定 https://gate.jyrac.stki.org/denied（?ip=<IP> を付けて飛ばす）
-//   GATE_LOG_ALLOWED            1 のとき、許可したリクエストも記録する（観察用）
+//   GATE_LOG_ALLOWED            1 のとき、許可したリクエストも、応答後に GATE_ACCESS として記録する
+//                               （ip / method / path / status / reason。アラートの突き合わせ用）
 //   GATE_INTERNAL_*             内部口（A、B）。internal.go
 //   GATE_SIGNED_SECRET          Worker 用の、署名つき例外の秘密（32 文字以上。空なら無効）。signed.go
 //   GATE_DB_HOST / GATE_DB_PORT(6543) / GATE_DB_NAME(postgres) / GATE_DB_USER / GATE_DB_PASSWORD
@@ -288,6 +289,29 @@ func deniedLocation(base string, ip netip.Addr) string {
 	return u.String()
 }
 
+// statusWriter は、アプリが返したステータスを記録する。
+// ReverseProxy が Flush / Hijack（WebSocket など）を使えるよう、Unwrap を実装している。
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 || code >= 200 { // 1xx（情報応答）は最終ステータスではない
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 type Gate struct {
 	store       *Store
 	next        http.Handler
@@ -338,8 +362,15 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if g.logAllowed {
-		log.Printf("GATE_ALLOW reason=%s ip=%q method=%q path=%q",
-			d.Reason, ip.String(), r.Method, r.URL.Path)
+		// 判定したIP（=ゲートが信用したIP）と、アプリが返したステータスを1行にまとめる。
+		// クエリ文字列は記録しない（トークン等が混ざりうるため）。
+		sw := &statusWriter{ResponseWriter: w}
+		defer func() {
+			log.Printf("GATE_ACCESS reason=%s ip=%q method=%q path=%q status=%d",
+				d.Reason, ip.String(), r.Method, r.URL.Path, sw.status)
+		}()
+		g.next.ServeHTTP(sw, r)
+		return
 	}
 
 	g.next.ServeHTTP(w, r)
