@@ -28,7 +28,7 @@ RUN apk add --no-cache curl && \
     tar -xzf /tmp/netbird.tar.gz -C /tmp/netbird-bin netbird
 
 # Casdoor のバージョン。Renovate による更新を許可している（renovate.json）。
-FROM casbin/casdoor:v4.33.0
+FROM casbin/casdoor:v4.34.0
 COPY conf/app.conf /conf/app.conf
 
 ARG BAO_VERSION=2.7.3
