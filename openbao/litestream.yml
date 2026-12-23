@@ -1,0 +1,15 @@
+snapshot:
+  interval: 24h
+  retention: 168h
+dbs:
+  - path: /data/casdoor.db
+    replica:
+      type: s3
+      bucket: casdoor-db
+      path: db
+      endpoint: https://rclone.netbird.cloud:8210
+      region: us-east-1
+      force-path-style: true
+      access-key-id: ${GATE_S3_ACCESS_KEY}
+      secret-access-key: ${GATE_S3_SECRET_KEY}
+      sync-interval: 1m

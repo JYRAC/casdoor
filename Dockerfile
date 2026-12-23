@@ -18,6 +18,21 @@ RUN go mod init gate && \
     go mod tidy && \
     go build -trimpath -ldflags="-s -w" -o /out/gate .
 
+# rclone（S3）への、NetBird 経由の TCP 中継（Vikunja の nbtcp.go と同じもの）
+FROM golang:1.27-alpine AS nbtcp-build
+ENV GOTOOLCHAIN=auto CGO_ENABLED=0
+WORKDIR /src
+COPY nbtcp.go ./
+RUN go mod init nbtcp && go build -trimpath -ldflags="-s -w" -o /out/nbtcp .
+
+# Litestream を取得
+FROM alpine:3.24 AS litestream-download
+ARG LITESTREAM_VERSION=0.5.17
+RUN apk add --no-cache curl && \
+    curl -fsSL -o /tmp/litestream.tar.gz \
+      "https://github.com/benbjohnson/litestream/releases/download/v${LITESTREAM_VERSION}/litestream-${LITESTREAM_VERSION}-linux-x86_64.tar.gz" && \
+    tar -xzf /tmp/litestream.tar.gz -C /tmp litestream
+
 # NetBird クライアントを取得
 FROM alpine:3.24 AS netbird-download
 ARG NETBIRD_VERSION=0.81.5
@@ -43,6 +58,16 @@ RUN curl -fsSL -o /tmp/bao.tar.gz \
 
 COPY --from=netbird-download /tmp/netbird-bin/netbird /usr/local/bin/netbird
 COPY --from=gate-build /out/gate /app/gate
+COPY --from=nbtcp-build /out/nbtcp /usr/local/bin/nbtcp
+COPY --from=litestream-download /tmp/litestream /usr/local/bin/litestream
+COPY openbao/litestream.yml /etc/litestream.yml
+COPY openbao/start.sh /start.sh
+COPY openbao/ca.crt /tmp/root-ca.crt
+COPY openbao/rclone-ca.crt /tmp/rclone-ca.crt
+# Litestream が rclone の証明書を検証するための、信頼する証明書
+RUN mkdir -p /data /etc/openbao && \
+    cat /etc/ssl/certs/ca-certificates.crt /tmp/root-ca.crt /tmp/rclone-ca.crt | tr -d '\r' > /etc/openbao/s3-trust.crt
+ENV RCLONE_NB_ADDR=100.125.61.26:8210
 # NetBird と、ゲートの実行確認（ビルド時）
 RUN chmod +x /usr/local/bin/netbird /app/gate && /usr/local/bin/netbird version
 
@@ -70,8 +95,8 @@ COPY openbao/entrypoint.sh /entrypoint.sh
 COPY openbao/netbird-up.sh /netbird-up.sh
 COPY openbao/netbird-swap.sh /netbird-swap.sh
 COPY openbao/netbird-register.sh /netbird-register.sh
-RUN sed -i 's/\r$//' /entrypoint.sh /netbird-up.sh /netbird-swap.sh /netbird-register.sh && \
-    chmod +x /entrypoint.sh /netbird-up.sh /netbird-swap.sh /netbird-register.sh
+RUN sed -i 's/\r$//' /start.sh /entrypoint.sh /netbird-up.sh /netbird-swap.sh /netbird-register.sh && \
+    chmod +x /start.sh /entrypoint.sh /netbird-up.sh /netbird-swap.sh /netbird-register.sh
 
 EXPOSE 8000
 ENTRYPOINT ["/entrypoint.sh"]

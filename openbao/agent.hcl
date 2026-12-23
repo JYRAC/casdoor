@@ -9,8 +9,13 @@ auto_auth {
   }
 }
 
-env_template "dataSourceName" {
-  contents = "{{ with secret \"database/creds/casdoor\" }}postgresql://{{ .Data.username }}.kuajmlczxracqobxkzee:{{ .Data.password }}@aws-0-us-west-2.pooler.supabase.com:6543/postgres?sslmode=require&binary_parameters=yes{{ end }}"
+# Litestream 用の S3 の鍵。GATE_ で始めると、ゲートが Casdoor には渡さない。
+env_template "GATE_S3_ACCESS_KEY" {
+  contents = "{{ with secret \"kv/data/secrets/shared/rclone-gdrive\" }}{{ .Data.data.access_key }}{{ end }}"
+}
+
+env_template "GATE_S3_SECRET_KEY" {
+  contents = "{{ with secret \"kv/data/secrets/shared/rclone-gdrive\" }}{{ .Data.data.secret_key }}{{ end }}"
 }
 
 # ゲート専用の、読み取りだけのDB資格情報（Casdoor 本体のロールとは別）。
@@ -39,7 +44,7 @@ exec {
     "-u", "HTTPS_PROXY", "-u", "HTTP_PROXY", "-u", "NO_PROXY",
     "-u", "https_proxy", "-u", "http_proxy", "-u", "no_proxy",
     "-u", "BAO_ADDR", "-u", "BAO_CACERT", "-u", "BAO_TLS_SERVER_NAME", "-u", "BAO_CLIENT_TIMEOUT",
-    "/app/gate"
+    "/start.sh"
   ]
   restart_on_secret_changes = "always"
 }
