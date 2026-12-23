@@ -52,8 +52,8 @@ use_netbird
 unset NB_SETUP_KEY
 
 # rclone（S3）へも NetBird 経由で出る。待ち受けは 127.0.0.2（NetBird の転送が届く 127.0.0.1 は使わない）。
-CASDOOR_NB_ADDR="$RCLONE_NB_ADDR" NBTCP_LISTEN=127.0.0.2:8210 nbtcp >&2 &
-echo "127.0.0.2 rclone.netbird.cloud" >> /etc/hosts
+CASDOOR_NB_ADDR="$RCLONE_NB_ADDR" NBTCP_LISTEN=127.0.0.2:8210 \
+  NBTCP_UPSTREAM_TLS=1 NBTCP_TLS_NAME=rclone.netbird.cloud NBTCP_TLS_CA=/etc/openbao/s3-trust.crt nbtcp >&2 &
 
 unwrap() {
   bao unwrap -field=token "$OPENBAO_WRAPPED_TOKEN" 2>/tmp/unwrap.err

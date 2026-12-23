@@ -175,6 +175,16 @@ func serve(ip net.IP, port int) int {
 		fmt.Fprintf(os.Stderr, "%s: 待ち受けに失敗しました: %v\n", tag, err)
 		return 1
 	}
+	var upstreamTLS *tls.Config
+	if os.Getenv("NBTCP_UPSTREAM_TLS") == "1" {
+		pem, err := os.ReadFile(tlsCA)
+		pool := x509.NewCertPool()
+		if err != nil || !pool.AppendCertsFromPEM(pem) {
+			fmt.Fprintf(os.Stderr, "%s: 証明書を読めません (%s)\n", tag, tlsCA)
+			return 2
+		}
+		upstreamTLS = &tls.Config{ServerName: tlsName, RootCAs: pool, MinVersion: tls.VersionTLS13}
+	}
 	fmt.Printf("%s: %s -> %s (SOCKS5 %s、TLS は終わらせず、そのまま流す)\n", tag, listen, target, socksAddr)
 	for {
 		c, err := ln.Accept()
@@ -186,6 +196,19 @@ func serve(ip net.IP, port int) int {
 			if err != nil {
 				c.Close()
 				return
+			}
+			// NBTCP_UPSTREAM_TLS=1 のときは、ここで TLS を張り、手元は平文で受ける（名前解決が要らない）
+			if upstreamTLS != nil {
+				t := tls.Client(up, upstreamTLS)
+				_ = t.SetDeadline(time.Now().Add(15 * time.Second))
+				if err := t.Handshake(); err != nil {
+					fmt.Fprintf(os.Stderr, "%s: TLS に失敗しました: %v\n", tag, err)
+					c.Close()
+					up.Close()
+					return
+				}
+				_ = t.SetDeadline(time.Time{})
+				up = t
 			}
 			pipe(c, up)
 		}()
