@@ -18,14 +18,10 @@ env_template "GATE_S3_SECRET_KEY" {
   contents = "{{ with secret \"kv/data/secrets/shared/rclone-gdrive\" }}{{ .Data.data.secret_key }}{{ end }}"
 }
 
-# ゲート専用の、読み取りだけのDB資格情報（Casdoor 本体のロールとは別）。
-# GATE_ で始まる環境変数は、ゲートが Casdoor の子プロセスには渡さない。
-env_template "GATE_DB_USER" {
-  contents = "{{ with secret \"database/creds/gate-reader\" }}{{ .Data.username }}.kuajmlczxracqobxkzee{{ end }}"
-}
-
-env_template "GATE_DB_PASSWORD" {
-  contents = "{{ with secret \"database/creds/gate-reader\" }}{{ .Data.password }}{{ end }}"
+# ゲートが、許可・拒否リストを取得するときの署名の鍵（gate Worker の GATE_POLICY_KEY と同じ値）。
+# GATE_ で始まる環境変数は、ゲートがアプリの子プロセスには渡さない。
+env_template "GATE_POLICY_KEY" {
+  contents = "{{ with secret \"kv/data/secrets/shared/gate\" }}{{ .Data.data.gate_policy_key }}{{ end }}"
 }
 
 # Worker（pr.jyrac.stki.org）の、署名つき例外の秘密（signed.go）。Casdoor の client_secret とは、別の値。

@@ -1,22 +1,25 @@
 package main
 
-// 許可・拒否リストの読み込み（Supabase）と、判定ロジック。
-//
-// ※ このファイルは Go のコンパイラなしで書きました（作成環境に Go が無いため）。
-//    取り込んだら、まず `go vet ./...` と `go test ./...` を通してください。
+// 許可・拒否リストの読み込み（gate Worker の GET /v1/policy）と、判定ロジック。
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
-	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // ---- ポリシー ----
@@ -91,152 +94,111 @@ func acceptAllow(p netip.Prefix) bool {
 	return p.Bits() >= 32
 }
 
-// ---- DB ----
+// ---- 取得元（gate Worker）----
 
-type DBConfig struct {
-	Host, Port, Name, User, Password, SSLMode, SSLRootCert string
+// PolicyConfig: GATE_POLICY_URL / GATE_POLICY_APP / GATE_POLICY_KEY
+type PolicyConfig struct{ URL, App, Key string }
+
+const (
+	policyMaxBody = 4 << 20
+	// SHA-256("")。GET なので本文はない
+	emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+)
+
+func (c PolicyConfig) validate() error {
+	u, err := url.Parse(c.URL)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return errors.New("GATE_POLICY_URL は https の URL にしてください")
+	}
+	if c.App == "" || len(c.Key) < 32 {
+		return errors.New("GATE_POLICY_APP と GATE_POLICY_KEY（32 文字以上）が必要です")
+	}
+	return nil
 }
 
-func (c DBConfig) connConfig() (*pgx.ConnConfig, error) {
-	q := url.Values{}
-	q.Set("sslmode", c.SSLMode)
-	if c.SSLRootCert != "" {
-		q.Set("sslrootcert", c.SSLRootCert)
-	}
-	u := url.URL{
-		Scheme:   "postgres",
-		User:     url.UserPassword(c.User, c.Password),
-		Host:     net.JoinHostPort(c.Host, c.Port),
-		Path:     "/" + c.Name,
-		RawQuery: q.Encode(),
-	}
-	cfg, err := pgx.ParseConfig(u.String())
-	if err != nil {
-		// エラー文に接続文字列（パスワード）が入らないよう、詳細は出さない
-		return nil, fmt.Errorf("invalid GATE_DB_* settings")
-	}
-	// Supavisor（トランザクションモード、6543）はプリペアドステートメントが使えない
-	cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
-	cfg.ConnectTimeout = 8 * time.Second
-	return cfg, nil
+// signPolicy は、Worker の src/policy.ts と同じ形にすること。
+func signPolicy(key, app, host, ts, nonce, method, path string) string {
+	m := hmac.New(sha256.New, []byte(key))
+	m.Write([]byte(strings.Join([]string{"gate-policy-v1", app, host, ts, nonce, method, path, emptySHA256}, "\n")))
+	return hex.EncodeToString(m.Sum(nil))
 }
 
-type IngestHealth struct {
-	Known      bool
-	OK         bool
-	IngestAgeS *float64
-	UsersAgeS  *float64
-	Err        error
+type wireEntry struct {
+	CIDR    string `json:"cidr"`
+	Expires *int64 `json:"expires"` // Unix 秒。null は無期限
 }
 
-func queryCIDRs(ctx context.Context, conn *pgx.Conn, q string, isAllow bool) ([]entry, error) {
-	rows, err := conn.Query(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []entry
-	for rows.Next() {
-		var cidr string
-		var exp *time.Time
-		if err := rows.Scan(&cidr, &exp); err != nil {
-			return nil, err
-		}
-		p, err := ParsePrefix(cidr)
+func toEntries(list []wireEntry, isAllow bool) ([]entry, error) {
+	out := make([]entry, 0, len(list))
+	for _, w := range list {
+		p, err := ParsePrefix(w.CIDR)
 		if err != nil {
-			log.Printf("GATE_POLICY_BAD_CIDR value=%q", cidr)
+			if !isAllow {
+				// 拒否を読み飛ばすと通してしまうので、全体を失敗にする
+				return nil, fmt.Errorf("bad deny cidr %q", w.CIDR)
+			}
+			log.Printf("GATE_POLICY_BAD_CIDR value=%q", w.CIDR)
 			continue
 		}
 		if isAllow && !acceptAllow(p) {
 			log.Printf("GATE_POLICY_IGNORED reason=allow_too_broad value=%q", p.String())
 			continue
 		}
-		if !isAllow && p.Bits() == 0 {
-			log.Printf("GATE_POLICY_DENY_ALL value=%q", p.String())
-		}
 		e := entry{prefix: p}
-		if exp != nil {
-			e.expires = *exp
+		if w.Expires != nil {
+			e.expires = time.Unix(*w.Expires, 0)
 		}
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
-// loader は、接続を1本使い回して、3つのビューを読む。
-// 以前は30秒ごとにつなぎ直していたが、そのたびに TLS と認証のやり取りが Supavisor から出て、
-// Egress を消費していた。Supavisor のトランザクションモードでは、クライアント接続を持ち続けても
-// DB側の接続は占有しない。エラー時と、maxAge を過ぎたときだけつなぎ直す。
-// 資格情報が入れ替わるときは、Agent がゲートごと再起動するので、古い資格情報を握り続けることはない。
-const connMaxAge = 30 * time.Minute
-
-type loader struct {
-	cfg      DBConfig
-	conn     *pgx.Conn
-	openedAt time.Time
-}
-
-func (l *loader) closeConn() {
-	if l.conn == nil {
-		return
-	}
-	// 相手が応答しなくても、ここで止まらないように、時間を区切る
-	cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	_ = l.conn.Close(cctx)
-	cancel()
-	l.conn = nil
-}
-
-func (l *loader) ensure(ctx context.Context) error {
-	if l.conn != nil && (l.conn.IsClosed() || time.Since(l.openedAt) > connMaxAge) {
-		l.closeConn()
-	}
-	if l.conn != nil {
-		return nil
-	}
-	cfg, err := l.cfg.connConfig()
+// loadPolicy は、1 回分を取得する。空のリストは正しい結果（全員拒否）。
+// allow / deny の項目がない応答は、失敗にする。
+func loadPolicy(ctx context.Context, client *http.Client, c PolicyConfig) (*Policy, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	conn, err := pgx.ConnectConfig(ctx, cfg)
-	if err != nil {
-		return fmt.Errorf("connect: %w", err)
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, err
 	}
-	l.conn, l.openedAt = conn, time.Now()
-	return nil
-}
+	nonce := hex.EncodeToString(raw)
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	req.Header.Set("X-Gate-App", c.App)
+	req.Header.Set("X-Gate-Timestamp", ts)
+	req.Header.Set("X-Gate-Nonce", nonce)
+	req.Header.Set("X-Gate-Signature",
+		signPolicy(c.Key, c.App, req.URL.Hostname(), ts, nonce, http.MethodGet, req.URL.RequestURI()))
 
-func (l *loader) Load(ctx context.Context) (*Policy, IngestHealth, error) {
-	if err := l.ensure(ctx); err != nil {
-		return nil, IngestHealth{}, err
-	}
-	allow, err := queryCIDRs(ctx, l.conn, "select cidr::text, expires_at from gate.allow_cidrs", true)
+	res, err := client.Do(req)
 	if err != nil {
-		l.closeConn()
-		return nil, IngestHealth{}, fmt.Errorf("allow_cidrs: %w", err)
+		return nil, err
 	}
-	deny, err := queryCIDRs(ctx, l.conn, "select cidr::text, expires_at from gate.deny_cidrs", false)
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status=%d", res.StatusCode)
+	}
+	var body struct {
+		Allow *[]wireEntry `json:"allow"`
+		Deny  *[]wireEntry `json:"deny"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, policyMaxBody)).Decode(&body); err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
+	if body.Allow == nil || body.Deny == nil {
+		return nil, errors.New("allow / deny がありません")
+	}
+	allow, err := toEntries(*body.Allow, true)
 	if err != nil {
-		l.closeConn()
-		return nil, IngestHealth{}, fmt.Errorf("deny_cidrs: %w", err)
+		return nil, err
 	}
-
-	var h IngestHealth
-	var ok *bool
-	var ia, ua *float64
-	err = l.conn.QueryRow(ctx,
-		"select ok, ingest_age_s::float8, users_age_s::float8 from gate.ingest_health limit 1",
-	).Scan(&ok, &ia, &ua)
+	deny, err := toEntries(*body.Deny, false)
 	if err != nil {
-		h.Err = err
-		if l.conn.IsClosed() {
-			l.conn = nil
-		}
-	} else {
-		h = IngestHealth{Known: true, OK: ok != nil && *ok, IngestAgeS: ia, UsersAgeS: ua}
+		return nil, err
 	}
-	return &Policy{allow: allow, deny: deny}, h, nil
+	return &Policy{allow: allow, deny: deny}, nil
 }
 
 // ---- ストアと定期読み込み ----
@@ -264,40 +226,30 @@ func fmtAge(p *float64) string {
 	return fmt.Sprintf("%.0f", *p)
 }
 
-// Run は interval ごとにDBを読み、成功したらポリシーを差し替える。
+// Run は interval ごとに取得し、成功したらポリシーを差し替える。
 // 失敗したら、前回の値のまま動く（期限は、判定のたびにメモリ上で確認される）。
-// 許可リストが空の結果は、全員を締め出す事故を避けるため、採用しない。
-func (s *Store) Run(ctx context.Context, c DBConfig, interval time.Duration) {
+func (s *Store) Run(ctx context.Context, c PolicyConfig, interval time.Duration) {
 	var (
-		lastOK              time.Time
-		lastAllow, lastDeny = -1, -1
-		failT               throttle
-		loadT               throttle
-		staleT              throttle
-		ingestT             throttle
-		ingestBad           bool
+		lastOK               time.Time
+		lastAllow, lastDeny  = -1, -1
+		failT, loadT, staleT throttle
 	)
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		// 署名ヘッダーを別の場所へ送らない
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
-	ld := &loader{cfg: c}
-	defer ld.closeConn()
 
 	for {
-		lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		p, h, err := ld.Load(lctx)
-		cancel()
+		p, err := loadPolicy(ctx, client, c)
 		now := time.Now()
-
-		switch {
-		case err != nil:
+		if err != nil {
 			if failT.ok(5*time.Minute, now) {
 				log.Printf("GATE_POLICY_LOAD_FAILED err=%v", err)
 			}
-		case len(p.allow) == 0:
-			if failT.ok(5*time.Minute, now) {
-				log.Printf("GATE_POLICY_REJECTED reason=empty_allowlist deny=%d", len(p.deny))
-			}
-		default:
+		} else {
 			s.p.Store(p)
 			lastOK = now
 			if len(p.allow) != lastAllow || len(p.deny) != lastDeny || loadT.ok(10*time.Minute, now) {
@@ -305,31 +257,9 @@ func (s *Store) Run(ctx context.Context, c DBConfig, interval time.Duration) {
 				lastAllow, lastDeny = len(p.allow), len(p.deny)
 			}
 		}
-
 		if !lastOK.IsZero() && now.Sub(lastOK) > 10*time.Minute && staleT.ok(5*time.Minute, now) {
 			log.Printf("GATE_POLICY_STALE age_s=%d", int(now.Sub(lastOK).Seconds()))
 		}
-
-		// 取り込みの状態は、通知のためだけに使う（判定にも /gate/healthz にも影響させない）
-		if err == nil {
-			switch {
-			case h.Err != nil:
-				if ingestT.ok(5*time.Minute, now) {
-					log.Printf("GATE_INGEST_HEALTH_UNREADABLE err=%v", h.Err)
-				}
-			case !h.OK:
-				ingestBad = true
-				if ingestT.ok(5*time.Minute, now) {
-					log.Printf("GATE_INGEST_STALE ingest_age_s=%s users_age_s=%s",
-						fmtAge(h.IngestAgeS), fmtAge(h.UsersAgeS))
-				}
-			case ingestBad:
-				ingestBad = false
-				ingestT.last = time.Time{}
-				log.Printf("GATE_INGEST_RECOVERED")
-			}
-		}
-
 		select {
 		case <-ctx.Done():
 			return

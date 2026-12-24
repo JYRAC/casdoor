@@ -40,14 +40,10 @@ jobs:
         run: |
           set -eu
           cd src
-          PGX=$(sed -n 's/^ARG PGX_VERSION=//p' Dockerfile)
-          test -n "$PGX"
           # Dockerfile と同じ手順で、モジュールを作る（テストは、ゲートのソースだけを使う）
           mkdir -p /tmp/gate && cp ./*.go /tmp/gate/
           cd /tmp/gate
           go mod init gate
-          go get "github.com/jackc/pgx/v5@${PGX}"
-          go mod tidy
           test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
           go vet ./...
           go test -race -count=1 ./...
