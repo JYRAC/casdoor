@@ -1,6 +1,10 @@
+# 退避ファイルを減らす: 30 秒の段をやめ、保持は 2 日
+levels:
+  - interval: 5m
+  - interval: 1h
 snapshot:
   interval: 24h
-  retention: 168h
+  retention: 48h
 dbs:
   - path: /data/casdoor.db
     replica:
