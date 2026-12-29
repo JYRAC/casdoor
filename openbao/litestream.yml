@@ -1,4 +1,6 @@
 # 退避ファイルを減らす: 30 秒の段をやめ、保持は 2 日
+# L1 の全件一覧を、15 秒ごとから 4 分ごとに減らす
+l0-retention-check-interval: 4m
 levels:
   - interval: 5m
   - interval: 1h
