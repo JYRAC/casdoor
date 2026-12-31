@@ -1,4 +1,7 @@
 #!/bin/sh
+# 通信量対策: NetBird の P2P 接続を試さず、中継だけにする
+export NB_FORCE_RELAY=true
+
 set -e
 umask 077
 
